@@ -23,10 +23,10 @@
                                                                                                   src/monitor.py --now <UTC>
 ```
 
-- **Step 1 — `src/ingest.py`**: Input: OpenSky `/states/all`, Open-Meteo `/v1/forecast` (Istanbul Airport `41.25, 28.75`, self-healing `past_days` + `forecast_days=7`), latest raw filenames, and `--run-time` · Output: atomic timestamped JSON payloads in `data/raw/opensky/<YYYYMMDDTHHMMSSZ>.json` and `data/raw/openmeteo/<YYYYMMDDTHHMMSSZ>.json` · Rebuildable from: external APIs (Open-Meteo up to 7 days back in automated mode; OpenSky live-only).
+- **Step 1 — `src/ingest.py`**: Input: OpenSky `/states/all`, Open-Meteo `/v1/forecast` (Istanbul Airport `41.25, 28.75`, self-healing `past_days` + `forecast_days=7`), latest raw filenames in `data/raw/`, and `--run-time` · Output: atomic timestamped JSON payloads in `data/raw/opensky/<YYYYMMDDTHHMMSSZ>.json` and `data/raw/openmeteo/<YYYYMMDDTHHMMSSZ>.json` · Rebuildable from: external APIs (Open-Meteo up to 7 days back in automated mode via `past_days`; OpenSky cannot be re-fetched historically—live snapshot only).
 - **Step 2 — `src/load.py`**: Input: all landed raw JSON files in `data/raw/opensky/` and `data/raw/openmeteo/`, `sql/schema.sql`, and `--run-time` · Output: M2 `STRICT` tables in `data/aviation.db` (`aircraft`, `flight_state`, `location`, `weather_reading`, `quarantine`) via guarded `UPSERT` with `0.25°` weather grid snapping · Rebuildable from: `data/raw/` via `python src/run_pipeline.py --skip-ingest`.
-- **Step 3 — `src/clean.py`**: Input: M2 tables in `data/aviation.db`, `sql/clean_schema.sql`, `src/clean_config.py`, `data/mappings/country_mapping.csv`, `data/mappings/aircraft_identity.csv`, and `--run-time` · Output: M3 `STRICT` cleaned tables (`aircraft_clean`, `flight_state_clean`, `weather_reading_clean`) and analytical views (`flight_state_resolved`, `weather_reading_resolved`) · Rebuildable from: M2 tables in `data/aviation.db` (full atomic rebuild).
-- **Step 4 — `src/validate.py`**: Input: M2 and M3 tables in `data/aviation.db` (`allow_create=False`) and `--run-time` · Output: `PASS` / `WARN` / `STOP` health report on stdout and exit code (`0` or `1`) · Rebuildable from: stateless check; re-runnable anytime against `data/aviation.db`.
+- **Step 3 — `src/clean.py`**: Input: M2 tables in `data/aviation.db`, `sql/clean_schema.sql`, `src/clean_config.py`, `data/mappings/country_mapping.csv`, `data/mappings/aircraft_identity.csv`, and `--run-time` · Output: M3 `STRICT` cleaned tables (`aircraft_clean`, `flight_state_clean`, `weather_reading_clean`) and analytical views (`flight_state_resolved`, `weather_reading_resolved`) · Rebuildable from: M2 base tables in `data/aviation.db` (or `data/raw/` via `--skip-ingest`).
+- **Step 4 — `src/validate.py`**: Input: M2 and M3 tables in `data/aviation.db` (`allow_create=False`) and `--run-time` · Output: `PASS` / `WARN` / `STOP` health report on stdout and exit code (`0` or `1`) · Rebuildable from: stateless read-only check; re-runnable anytime against `data/aviation.db`.
 - **External Monitor — `src/monitor.py`**: Input: `data/pipeline_log.db` and `data/aviation.db` (both opened read-only via `mode=ro`) and `--now` · Output: 4-check `PASS` / `ALARM` report (`last_success`, `gaps`, `completeness`, `freshness`) and exit code (`0` or `1`) · Rebuildable from: stateless external check; re-runnable anytime against both databases.
 
 ---
@@ -35,64 +35,53 @@
 
 | Decision | Our choice | Why |
 | :--- | :--- | :--- |
-| **Ingestion: where each run starts** | Reads the latest timestamped filename in `data/raw/openmeteo/` and `data/raw/opensky/`. Open-Meteo computes `gap_days` since the last file and requests `past_days = min(7, max(1, gap_days + 1))` plus `forecast_days=7`; OpenSky queries live `/states/all` at `--run-time` and warns if the gap exceeds `2.0h` | Automatically heals missed runs for hourly weather up to 7 days without manual intervention, while logging an explicit `WARN` whenever an OpenSky outage exceeds 2 hours |
-| **Overlap** | `24 hours` (`OPENMETEO_OVERLAP_DAYS = 1`) for Open-Meteo; `0 hours` (`OPENSKY_SOURCE_MEMORY_HOURS = 0`) for OpenSky | Open-Meteo revises recent hourly values retroactively; a 1-day overlap captures late model updates and heals missed runs within our 6-hour schedule while keeping payloads bounded at `192` hourly rows on normal runs (see delay analysis below) |
-| **Loading** | Full reload of all landed raw JSON files in `data/raw/opensky/` and `data/raw/openmeteo/` inside a single atomic transaction (`with con:`) on every run | Simple, deterministic, and immune to manifest drift. Loads `7` raw files (`40,769` net new rows) in **`0.50s`** and `9` raw files (`51,263` flight states, `504` weather readings) in **`0.66s`**. At ~11,000 flight states per 6-hour run (4 runs/day), full reload remains well under 60s up to ~700 runs (~6 months), after which we would migrate to a transactional file manifest table |
-| **Version rule** | Guarded `UPSERT` using `retrieved_at` (`ON CONFLICT (...) DO UPDATE SET ... WHERE excluded.retrieved_at > <table>.retrieved_at`) across `aircraft`, `flight_state`, `location`, and `weather_reading` | Guarantees that the newest retrieval always wins regardless of file read order, so re-loading older raw files during backfills or recovery can never overwrite newer versions |
-| **Cleaning** | Full rebuild (`DELETE` + `INSERT` inside one atomic transaction) of `country_mapping`, `aircraft_identity`, and all `*_clean` tables on every run (`0.67s`–`0.88s`), leaving M2 tables untouched | Ensures all flags and distribution-based checks (median/MAD) are computed consistently over the complete accumulated history with zero stale rows; historical `unusual_low`/`unusual_high` flags may shift slightly as history grows |
-| **Validation updates (M5)** | Run-time freshness (`FRESHNESS_MAX_HOURS = 36` from `--run-time`), batch volume check (`0.10x`–`10.0x` of historical median), and airborne-only missing altitude check (`MAX_AIRBORNE_MISSING_SHARE_WARN = 0.05`) | Measures freshness against the pipeline clock instead of `MAX(observed_at)` so stalled feeds are caught, detects empty or anomalous batches, and removes the permanent M3 `WARN` caused by on-ground transponders omitting barometric altitude |
-| **The clock** | `--run-time` ISO 8601 UTC parameter parsed via `src/db.py:parse_run_time()` (defaults to current UTC) and passed from `run_pipeline.py` to every child step; `wall_clock_utc()` (`datetime.now()`) is restricted exclusively to log `started_at` and `finished_at` | Makes every run, freshness check, and offline rebuild fully deterministic and reproducible |
+| **Ingestion: where each run starts** | **Incremental** — reads the latest UTC filename timestamp in `data/raw/openmeteo/` and `data/raw/opensky/` (`get_last_file_time`). Open-Meteo computes `gap_days` since the last file and requests `past_days = min(7, max(1, gap_days + 1))` plus `forecast_days=7` (self-healing incremental); OpenSky queries live `/states/all` at `--run-time` (append-only snapshot) and logs a `WARN [OpenSky]` if the gap exceeds `2.0h` | Enables stateless recovery after missed runs without coupling ingestion to SQLite state, healing hourly weather gaps up to 7 days automatically while flagging OpenSky outages loudly |
+| **Overlap** | `24 hours` (`OPENMETEO_OVERLAP_DAYS = 1`, `past_days = gap_days + 1`, capped at `7`) for Open-Meteo; `0 hours` (`OPENSKY_SOURCE_MEMORY_HOURS = 0`) for OpenSky | Open-Meteo updates recent hourly model analyses retroactively across a 24-hour window; a 1-day overlap captures late revisions and heals missed runs while keeping normal payloads bounded at `192` hourly rows (see delay analysis below) |
+| **Loading** | **Full reload** of all landed raw JSON files in `data/raw/opensky/` and `data/raw/openmeteo/` inside a single atomic transaction (`with con:`) on every run | Simple, deterministic, and immune to manifest drift. Loads `7` raw files (`40,769` rows) in **`0.50s`**, `9` files (`51,263` flight states) in **`0.66s`**, and `20+` files (`131,034+` flight states, `528+` weather readings) in **`~1.0–2.1s`**. Under the daily schedule (~11,000 flight states/day), full reload remains under `15s` for over 1 year and well under `60s` up to ~`2M+` rows, after which we would migrate to a transactional file-manifest incremental loader |
+| **Version rule** | Guarded `UPSERT` using `retrieved_at` (ISO 8601 UTC parsed from raw filename): `ON CONFLICT (...) DO UPDATE SET ... WHERE excluded.retrieved_at > <table>.retrieved_at` across `aircraft`, `flight_state`, `location`, and `weather_reading` | Guarantees that the newest observation or revision always wins regardless of file read order during backfills. Open-Meteo coordinates are normalised to a `0.25°` grid in `load.py` so minor model grid shifts (`41.25` vs `41.258`) stay under one logical `location_key` |
+| **Cleaning** | **Full rebuild** (`DELETE` + `INSERT` inside one atomic transaction) of `country_mapping`, `aircraft_identity`, and all `*_clean` tables on every run (`0.67s`–`2.15s`), leaving M2 base tables untouched | Context-dependent checks (IQR/MAD outlier flags, cross-field rules, mapping counts) always see the complete accumulated history with zero stale rows; batch boundaries never alter flags. Note: historical `unusual_low`/`unusual_high` flags may shift slightly as new days expand the distribution |
+| **Validation updates (M5)** | Run-time freshness (`FRESHNESS_MAX_HOURS = 36` measured from `--run-time`), batch volume check (`0.10x`–`10.0x` of historical median), and airborne-only missing altitude check (`MAX_AIRBORNE_MISSING_SHARE_WARN = 0.05`) | Measures freshness against the pipeline clock instead of `MAX(observed_at)` so stalled feeds are caught, detects empty or anomalous batches, and removes the permanent M3 `WARN` caused by on-ground transponders omitting barometric altitude |
+| **The clock & backfills** | Shared `--run-time` ISO 8601 UTC parameter parsed via `src/db.py:parse_run_time()` (defaults to current UTC) and passed by `run_pipeline.py` to every child step; `wall_clock_utc()` (`datetime.now()`) is restricted exclusively to `started_at` / `finished_at` log timestamps. Backfills and rule-change rebuilds run offline via `python src/run_pipeline.py --skip-ingest --run-time <UTC>` | Guarantees deterministic, reproducible runs and backfills. Because `load.py` performs a full reload with guarded `UPSERT` and `clean.py` performs a full atomic rebuild, re-running `--skip-ingest` after a rule change replaces derived state without duplicating rows and yields identical tables on repeated runs with the same `--run-time` |
 
 ### How late our data arrives
-We measure source arrival lag by comparing each record's event timestamp (`observed_at`) against its retrieval timestamp (`retrieved_at`) for realized observations (`observed_at <= retrieved_at`):
+We measured arrival latency directly from our landed raw files loaded into `data/aviation.db` by comparing each record's event timestamp (`observed_at`) against its retrieval timestamp (`retrieved_at`):
 
 ```sql
 SELECT
-    'flight_state' AS source_table,
-    COUNT(*) AS n_rows,
-    ROUND(AVG((julianday(retrieved_at) - julianday(observed_at)) * 86400), 1) AS avg_lag_sec,
-    ROUND(MAX((julianday(retrieved_at) - julianday(observed_at)) * 86400), 1) AS max_lag_sec
-FROM flight_state
-WHERE observed_at <= retrieved_at
-UNION ALL
-SELECT
-    'weather_reading' AS source_table,
-    COUNT(*) AS n_rows,
-    ROUND(AVG((julianday(retrieved_at) - julianday(observed_at)) * 24), 2) AS avg_lag_hours,
-    ROUND(MAX((julianday(retrieved_at) - julianday(observed_at)) * 24), 2) AS max_lag_hours
-FROM weather_reading
-WHERE observed_at <= retrieved_at;
+    ROUND(MIN((julianday(retrieved_at) - julianday(observed_at)) * 86400), 1) AS min_delay_sec,
+    ROUND(AVG((julianday(retrieved_at) - julianday(observed_at)) * 86400), 1) AS avg_delay_sec,
+    ROUND(MAX((julianday(retrieved_at) - julianday(observed_at)) * 86400), 1) AS max_delay_sec
+FROM flight_state;
 ```
 
-| Source Table | Observed Lag Behaviour | Evidence from Pipeline Runs |
+| Source Table | Batches Measured | Observed Delay / Revision Behaviour |
 | :--- | :--- | :--- |
-| `flight_state` (OpenSky) | Live ADS-B state vectors arrive with ~`10s`–`15s` transmission lag; OpenSky drops stale aircraft vectors upstream | In `run_id=9c1080ed` (`run_time=2026-11-22T16:27:44Z`), the latest `flight_state` `observed_at` was `2026-11-22T16:27:34Z` (`10.0s` lag) |
-| `weather_reading` (Open-Meteo) | Hourly timestamps align to top-of-hour UTC (`HH:00:00Z`), with values updated retroactively across the `past_days=1` (`24h`) overlap window | In `run_id=9c1080ed`, `ingest.py` fetched `192` hourly rows (`past_days=1`) and `load.py` reported `504 total (+0 net new)` because all overlapping hours were already present and guarded by `retrieved_at` |
-
-*(TODO: Paste the exact numeric output table from the SQL latency query above after the 7-day run completes and before tagging `m5`.)*
+| `flight_state` (OpenSky) | 16 batches | **`min = -18.0 s`** (minor clock skew between ADS-B receivers and local UTC clock), **`avg = 29.1 s`**, **`max = 75,297.0 s`** (~20.9 hours, stale transponders still cached/reported upstream by OpenSky). Fresh live vectors typically lag by ~`10s` (e.g., `run_id=9c1080ed`: `run_time=2026-11-22T16:27:44Z`, latest `observed_at=2026-11-22T16:27:34Z`). |
+| `weather_reading` (Open-Meteo) | 6+ batches | Hourly analysis/forecast grid aligns to top-of-hour UTC (`HH:00:00Z`) and covers `-past_days` through `+7 forecast_days`. Re-fetching with a 1-day overlap (`past_days = gap_days + 1`) replaces earlier forecast hours with settled observations via the guarded `retrieved_at` upsert (verified in `run_id=9c1080ed` with `192` fetched rows $\rightarrow$ `+0 net new` when hours already existed, and `run_id=09de1b78` with `+24 net new` rows after a missed-run outage). |
 
 ### The source's memory
-- **Open-Meteo (`/v1/forecast`):** Automated catch-up is capped at **`OPENMETEO_MAX_PAST_DAYS = 7`** (`7 days` / `168 hours`) per call (Open-Meteo supports up to `92` past days manually). Any outage shorter than 7 days heals automatically on the next scheduled run; an outage longer than 7 days logs a `WARN` in `ingest.py` and leaves permanent hourly gaps unless manually backfilled. `src/monitor.py` detects any missing hour in the trailing 48-hour window (`COMPLETENESS_HOURS = 48`) via its recursive-CTE `completeness` check and raises an `ALARM`.
-- **OpenSky Network (`/states/all`):** Has **`0` hours of historical memory (`OPENSKY_SOURCE_MEMORY_HOURS = 0`)**—it returns only live aircraft active at the moment of the HTTP request. Any outage causing a missed 6-hour run permanently loses that global flight snapshot and cannot be backfilled from the API. We detect such outages loudly via `ingest.py`'s `> 2.0h` gap `WARN` and `src/monitor.py`'s `gaps` (`MAX_GAP_HOURS = 14.0`), `last_success` (`LAST_SUCCESS_MAX_HOURS = 14.0`), and `freshness` (`FRESHNESS_MAX_HOURS = 14.0`) `ALARM` checks.
+- **Open-Meteo (`/v1/forecast`):** Automated catch-up is configured with **`OPENMETEO_MAX_PAST_DAYS = 7`** (`168 hours`) per call (the upstream endpoint supports up to `92` past days manually). Any outage shorter than 7 days heals automatically on the next scheduled run; an outage longer than 7 days causes permanent loss of intermediate hourly observations unless backfilled manually, causing `ingest.py` to emit a loud `WARN [Open-Meteo]` naming the gap and `src/monitor.py` to raise `ALARM completeness` against the trailing 48-hour calendar (`COMPLETENESS_HOURS = 48`).
+- **OpenSky Network (`/states/all`):** Source memory is **`0` hours (`OPENSKY_SOURCE_MEMORY_HOURS = 0`)**—real-time state vector snapshot only. Any missed run permanently drops that instant's global airborne snapshot and cannot be backfilled from the API. Whenever the gap since the last OpenSky file exceeds `2.0h`, `ingest.py` logs a loud `WARN [OpenSky]` documenting the unrecoverable snapshot gap, and `src/monitor.py` raises `ALARM` on `gaps` (`> 48.0h` under the daily schedule; `> 14.0h` during the initial 6-hourly phase), `last_success`, and `freshness` (`> 36.0h`).
 
 ---
 
 ## 3. Operations
+
 - **Schedule:**
-  The pipeline is scheduled on Windows via **Task Scheduler** using the committed task definition [`ops/AviationPipelineRun.xml`](../ops/AviationPipelineRun.xml) and launcher script [`ops/run_pipeline.bat`](../ops/run_pipeline.bat). To register or recreate the schedule on a Windows host:
+  The pipeline is scheduled on Windows via **Task Scheduler** using the committed task definition [`ops/AviationPipelineRun.xml`](../ops/AviationPipelineRun.xml) and launcher scripts [`ops/run_pipeline.bat`](../ops/run_pipeline.bat) and [`ops/run_monitor.bat`](../ops/run_monitor.bat). To register or recreate the schedule on a Windows host:
   1. Adjust the repository path and Python executable path in `ops/run_pipeline.bat`, `ops/run_monitor.bat`, and `ops/AviationPipelineRun.xml` if installing on a different machine.
   2. Import the task via **Task Scheduler → Import Task...** (selecting `ops/AviationPipelineRun.xml`) or register it from PowerShell/CMD:
      ```powershell
      schtasks /Create /TN "AviationPipelineRun" /XML ops\AviationPipelineRun.xml
      ```
-  3. Confirm the task settings: trigger repeats every **6 hours (`PT6H`)**, **Run whether user is logged on or not** (`LogonType: Password`) is enabled, **Start in** (`WorkingDirectory`) points to the repository root, and **If the task is already running** is set to **Do not start a new instance** (`IgnoreNew`).
-  4. Register [`ops/run_monitor.bat`](../ops/run_monitor.bat) as a separate scheduled task running ~15 minutes after each pipeline trigger so `src/monitor.py` acts as an independent dead-man's switch if the pipeline task fails to launch.
+  3. Confirm the task settings: daily trigger (initially configured as 6-hourly `PT6H` on Nov 22 to verify missed-run recovery, then adjusted to daily on Nov 23), **Run whether user is logged on or not** (`LogonType: Password`), **Run task as soon as possible after a scheduled start is missed** (`StartWhenAvailable: true`), **Start in** (`WorkingDirectory`) pointing to the repository root, and **If the task is already running** set to **Do not start a new instance** (`IgnoreNew`).
+  4. Register [`ops/run_monitor.bat`](../ops/run_monitor.bat) as a separate scheduled task (`AviationPipelineMonitor`) running 5–13 minutes after each pipeline trigger so `src/monitor.py` acts as an independent dead-man's switch if the pipeline fails to launch.
 
-- **Run by hand:**
+- **Run by hand (full 4-step pipeline):**
   ```bash
   python src/run_pipeline.py
   ```
-  Verified full 4-step run output (`run_id=9c1080ed`):
+  Verified full run output (`run_id=9c1080ed`):
   ```text
   === PIPELINE RUN START | run_id=9c1080ed | run_time=2026-11-22T16:27:44Z | skip_ingest=False ===
 
@@ -154,11 +143,11 @@ WHERE observed_at <= retrieved_at;
   PIPELINE SUCCEEDED: run_id=9c1080ed completed all 4 steps (run_time=2026-11-22T16:27:44Z).
   ```
 
-- **Rebuild / backfill:**
+- **Rebuild / backfill from landed raw data (offline):**
   ```bash
   python src/run_pipeline.py --skip-ingest --run-time 2026-10-01T12:00:00Z
   ```
-  Rebuilds `data/aviation.db` offline from all landed JSON files in `data/raw/` without network calls. Running `--skip-ingest` twice with the same `--run-time` produces identical tables via guarded `UPSERT` and full atomic clean rebuild. Verified offline rebuild output (`run_id=ea8caf91`):
+  Rebuilds `data/aviation.db` offline from all landed JSON files in `data/raw/` without network calls. Because `load.py` and `clean.py` perform full atomic rebuilds with guarded upserts, backfilling after a cleaning-rule fix requires only `--skip-ingest` and produces identical tables on repeated runs with the same `--run-time`. Verified offline rebuild output (`run_id=ea8caf91`):
   ```text
   === PIPELINE RUN START | run_id=ea8caf91 | run_time=2026-10-01T12:00:00Z | skip_ingest=True ===
 
@@ -214,47 +203,65 @@ WHERE observed_at <= retrieved_at;
   PIPELINE SUCCEEDED: run_id=ea8caf91 completed all 3 steps (run_time=2026-10-01T12:00:00Z).
   ```
 
-- **External monitoring:** `python src/monitor.py [--now <ISO-8601-UTC>]` (opens `data/pipeline_log.db` and `data/aviation.db` read-only via `mode=ro`).
-- **Exit codes:** `0` success (all executed steps succeeded / all `monitor.py` checks `PASS`) · `1` step failure or `ALARM` (HTTP 401/403 or exhausted retries in `ingest.py`, atomic rollback in `load.py`/`clean.py`, `STOP` check in `validate.py`, or any `ALARM` in `monitor.py`; downstream steps do not run) · `75` already running (`data/pipeline.lock` already exists via `os.O_CREAT | os.O_EXCL`, zero steps run) · `124` timeout (step exceeded `STEP_TIMEOUTS`: `ingest.py` `120s`, `load.py` `180s`, `clean.py` `180s`, `validate.py` `60s`, or `PIPELINE_STEP_TIMEOUT_SEC` override).
-- **Logs:**
+- **External health check (read-only monitor):**
+  ```bash
+  python src/monitor.py
+  ```
+  Accepts optional `--now <ISO-8601-UTC>`, `--db`, and `--log-db`; opens `data/pipeline_log.db` and `data/aviation.db` read-only via `mode=ro`.
+
+- **Exit codes:** `0` success (all executed steps succeeded / all 4 `monitor.py` checks `PASS`) · `1` step failure or `ALARM` (HTTP 401/403 or exhausted retries in `ingest.py`, atomic rollback in `load.py`/`clean.py`, `STOP` check in `validate.py`, or any `ALARM` in `monitor.py`; downstream steps do not run) · `75` already running (`data/pipeline.lock` already exists via `os.O_CREAT | os.O_EXCL`, zero steps run) · `124` timeout (step exceeded `STEP_TIMEOUTS`: `ingest.py` `120s`, `load.py` `180s`, `clean.py` `180s`, `validate.py` `60s`, or `PIPELINE_STEP_TIMEOUT_SEC` override).
+
+- **Logs & state:**
   - Structured per-step run log: `data/pipeline_log.db` (table `pipeline_run`: `run_id`, `run_time`, `step`, `started_at`, `finished_at`, `exit_code`, `detail`; gitignored and submitted separately).
   - Lock file: `data/pipeline.lock` (created atomically on startup, removed in `finally:`, gitignored).
   - Scheduled console output: `logs/pipeline.log` (via `ops/run_pipeline.bat`) and `logs/monitor.log` (via `ops/run_monitor.bat`), both gitignored.
+  - Schedule files: `ops/AviationPipelineRun.xml`, `ops/run_pipeline.bat`, `ops/run_monitor.bat`.
 
 ---
 
 ## 4. Evidence
 
 ### The schedule
-- **Host machine:** Muhammet Ali Öztürk's Windows workstation (`DESKTOP-IU6TDC9\Ali`, working directory `C:\Users\Ali\Desktop\Aviation_Delays_Weather_Modeling`).
-- **Interval:** Every **6 hours (`PT6H` — 4 runs/day)** starting `2026-11-22T20:07:00` local time (`MultipleInstancesPolicy: IgnoreNew`, `LogonType: Password`, `StartWhenAvailable: true`, `DisallowStartIfOnBatteries: false`). `src/monitor.py` enforces a `14.0h` threshold (`2 × 6h` interval + `2h` buffer) for `last_success`, `gaps`, and `freshness`.
+- **Host machine:** Muhammet Ali Öztürk's Windows laptop (`DESKTOP-IU6TDC9\Ali`, working directory `C:\Users\Ali\Desktop\Aviation_Delays_Weather_Modeling`, Python 3.14).
+- **Interval:** Initially scheduled **6-hourly (`PT6H`)** starting `2026-11-22T20:07:00` TRT (with `14.0h` monitor thresholds) to capture Drill 5 missed-run recovery, then adjusted on `2026-11-23` to **Daily** (`20:07 TRT`, updated to `18:35 TRT` on `2026-11-29`) with `Run task as soon as possible after a scheduled start is missed` (`StartWhenAvailable: true`) and `src/monitor.py` thresholds updated to `gaps > 48.0h` and `freshness / last_success > 36.0h`. A separate `AviationPipelineMonitor` task runs 5–13 minutes later as a dead-man's switch.
 - **Committed ops files:** [`ops/AviationPipelineRun.xml`](../ops/AviationPipelineRun.xml), [`ops/run_pipeline.bat`](../ops/run_pipeline.bat), and [`ops/run_monitor.bat`](../ops/run_monitor.bat).
 
 ### The run log
-Summary queries executed against `data/pipeline_log.db`:
+Query executed against `data/pipeline_log.db` on `2026-11-29`:
 
 ```sql
 SELECT
-    MIN(run_time) AS first_run,
-    MAX(run_time) AS last_run,
-    COUNT(DISTINCT run_id) AS total_runs,
-    COUNT(DISTINCT substr(run_time, 1, 10)) AS days_covered,
+    substr(run_time, 1, 10) AS day,
+    COUNT(DISTINCT run_id) AS runs,
+    SUM(CASE WHEN exit_code = 0 THEN 1 ELSE 0 END) AS ok_steps,
     SUM(CASE WHEN exit_code != 0 THEN 1 ELSE 0 END) AS failed_steps
-FROM pipeline_run;
-
-SELECT step, exit_code, COUNT(*) AS occurrences, MAX(detail) AS sample_detail
 FROM pipeline_run
-WHERE exit_code != 0
-GROUP BY step, exit_code
-ORDER BY occurrences DESC;
+GROUP BY day
+ORDER BY day;
 ```
+
+Output:
 
 ```text
-[TODO: Paste the final 7+ consecutive day summary and failure-by-step output from data/pipeline_log.db before tagging m5.]
+('2026-10-01', 1, 3, 0)   -- --skip-ingest reproducibility test (run_id=ea8caf91)
+('2026-11-22', 8, 20, 3)  -- initial live runs + Drills 1-4 & 6 + first scheduled 20:07 TRT run
+('2026-11-23', 4, 4, 3)   -- Drill 5 missed-run recovery + real ingest.py bug fixed same day
+('2026-11-24', 1, 4, 0)   -- scheduled daily run
+('2026-11-25', 1, 4, 0)   -- scheduled daily run
+('2026-11-26', 1, 4, 0)   -- scheduled daily run
+('2026-11-28', 1, 4, 0)   -- scheduled daily run (healed natural Nov 27 laptop-off day)
+('2026-11-29', 1, 4, 0)   -- scheduled daily run (18:35 TRT / 15:35:02Z)
 ```
 
+- **Summary:** `18` total runs (`47` succeeded steps, `6` failed steps) covering **7 active scheduled days** from `2026-11-22` through `2026-11-29T15:35:02Z` (spanning 8 calendar days) plus `1` historical offline `--skip-ingest` test (`2026-10-01`).
+- **Failures recorded (`6` total):**
+  - `src/ingest.py` (`exit_code=1`, 1× on Nov 22): Drill 1 credential failure (`run_id=f74eac77`, HTTP 401).
+  - `src/clean.py` (`exit_code=1`, 1× on Nov 22): Drill 2 intentional step failure (`run_id=75518986`).
+  - `src/ingest.py` (`exit_code=124`, 1× on Nov 22): Drill 3 timeout after `3.0s` (`run_id=16b6af25`).
+  - `src/ingest.py` (`exit_code=1`, 3× on Nov 23): Genuine `NameError` typo (`len(stats)` instead of `len(states)`) introduced while editing the Drill 1 hook (`run_id=8d695476`, `056848b9`, `20c00b7e`). The runner halted immediately at `src/ingest.py` without touching `data/aviation.db`; the bug was fixed and recovered cleanly in `run_id=09de1b78`.
+
 ### Missed runs
-- **What we did:** We deliberately allowed an outage of over 20 hours (missing 3 consecutive 6-hour scheduled triggers between `2026-11-22T20:29:43Z` and `2026-11-23T17:05:03Z`, exceeding `monitor.py`'s `14.0h` threshold).
+- **What we did:** After the `2026-11-22T20:29:43Z` run, the laptop was powered off overnight through the afternoon of `2026-11-23`, deliberately missing three consecutive 6-hour scheduled triggers (`02:07`, `08:07`, and `14:07` TRT — a `20.6h` outage exceeding the then-configured `14.0h` threshold).
 - **The `ALARM` before recovery (`python src/monitor.py`):**
   ```text
   ALARM last_success   last full success 20.6h ago (2026-11-22T20:29:43Z) > 14.0h limit
@@ -263,13 +270,13 @@ ORDER BY occurrences DESC;
   ALARM freshness      stale relative to cutoff 2026-11-23T03:05:52Z: flight_state latest=2026-11-22T20:29:53Z; weather_reading stale: loc=1(2026-11-22T20:29:43Z)
   ```
 - **Completeness and freshness before and after recovery:**
-  Before the recovery run, `weather_reading_clean` held `504` hourly rows last refreshed on `2026-11-22T20:29:43Z` (`48/48` calendar hours existed from the prior 7-day forecast horizon, but all observations were stale relative to `--now`):
+  Before the recovery run, `weather_reading_clean` held `504` hourly rows last refreshed on `2026-11-22T20:29:43Z` (`48/48` calendar hours existed from the prior 7-day forecast horizon, but both feeds were stale relative to `--now`):
   ```text
   BEFORE_MAX_RETRIEVED: ('2026-11-22T20:29:43Z', 504)
   ```
   The recovery run (`python src/run_pipeline.py`, `run_id=09de1b78`, `run_time=2026-11-23T17:24:12Z`) fetched `11,879` live OpenSky states and `192` Open-Meteo hourly rows (`past_days=1` overlap), loaded `20` raw files (`+45,543` net new flight states, `+24` net new weather hours, `elapsed_sec: 2.05s`), rebuilt all cleaned tables (`2.15s`), and passed all `7` `validate.py` checks (`VALIDATION SUCCESS: Pipeline is healthy.`).
 
-  After recovery, `weather_reading_clean` expanded to `528` rows with updated `retrieved_at` across the overlapping 24-hour window, and `monitor.py` returned `PASS` on `last_success`, `completeness`, and `freshness` while continuing to report `ALARM` on the historical `20.3h` gap inside the 7-day lookback window (confirming `gaps` also raises `ALARM` with `Exit code: 1`):
+  After recovery, `weather_reading_clean` expanded to `528` rows with updated `retrieved_at` across the overlapping 24-hour window, and `monitor.py` returned `PASS` on `last_success`, `completeness`, and `freshness` while retaining `ALARM` on the historical `20.3h` gap inside the 7-day lookback window (confirming `gaps` raises `ALARM` with `Exit code: 1`):
   ```text
   AFTER_MAX_RETRIEVED: ('2026-11-23T17:24:12Z', 528)
   ```
@@ -280,6 +287,7 @@ ORDER BY occurrences DESC;
   PASS  freshness      both feeds fresh within 14.0h (fs=2026-11-23T17:24:11Z, wr=2026-11-23T17:24:12Z)
   Exit code: 1
   ```
+- **Natural second recovery (`2026-11-27` $\rightarrow$ `2026-11-28`):** On `2026-11-27` the laptop remained powered off for the day; the scheduled `2026-11-28` run automatically healed the missed Open-Meteo hours via `past_days = gap_days + 1`, maintaining `completeness` at `48/48 PASS` and staying within the `48.0h` gap limit.
 
 ### Drills
 All drill hooks (`PIPELINE_DRILL_BAD_CRED`, `PIPELINE_DRILL_FAIL_STEP`, `PIPELINE_DRILL_SLEEP_SEC`, `PIPELINE_STEP_TIMEOUT_SEC`) are disabled by default and left unset in the tagged commit. Each failure mode was verified individually, and its outcome was confirmed in `data/pipeline_log.db`:
@@ -288,13 +296,13 @@ All drill hooks (`PIPELINE_DRILL_BAD_CRED`, `PIPELINE_DRILL_FAIL_STEP`, `PIPELIN
 
 2. **A step that fails (`PIPELINE_DRILL_FAIL_STEP=clean`):** Executed `python src/run_pipeline.py --skip-ingest` with `PIPELINE_DRILL_FAIL_STEP=clean` (`run_id=75518986`, `run_time=2026-11-22T20:26:59Z`). `src/load.py` completed cleanly (`exit_code=0`, `13 raw files`, `rows_added: 0`, `0.87s`), after which `src/clean.py` triggered the intentional fault (`ERROR [clean.py]: Kasıtlı Failure Drill tetiklendi (PIPELINE_DRILL_FAIL_STEP=clean).`) and exited `1`. The runner stopped immediately (`PIPELINE FAILED: run_id=75518986 stopped at src/clean.py with exit code 1.`, shell `Exit code: 1`), `src/validate.py` did not run, `data/aviation.db` remained unchanged, and `pipeline_run` recorded exactly two rows (`src/load.py` `exit_code=0`, `src/clean.py` `exit_code=1`).
 
-3. **A step that hangs (`PIPELINE_DRILL_SLEEP_SEC=10`, `PIPELINE_STEP_TIMEOUT_SEC=3`):** Executed `python src/run_pipeline.py` with a 10-second artificial sleep and a 3-second timeout (`run_id=16b6af25`, `run_time=2026-11-22T20:28:10Z`). The runner terminated `src/ingest.py` after 3.0s (`ERROR [src/ingest.py]: TIMEOUT after 3.0s`), printed `PIPELINE FAILED: run_id=16b6af25 stopped at src/ingest.py with exit code 124 (timeout).` (shell `Exit code: 124`), skipped all downstream steps, and logged `('16b6af25', '2026-11-22T20:28:10Z', 'src/ingest.py', 124, 'TIMEOUT after 3.0s')` in `pipeline_run`.
+3. **A step that hangs (`PIPELINE_DRILL_SLEEP_SEC=10`, `PIPELINE_STEP_TIMEOUT_SEC=3`):** Executed `python src/run_pipeline.py` with a 10-second artificial sleep and a 3-second timeout (`run_id=16b6af25`, `run_time=2026-11-22T20:28:10Z`). The runner terminated `src/ingest.py` after `3.0s` (`ERROR [src/ingest.py]: TIMEOUT after 3.0s`), printed `PIPELINE FAILED: run_id=16b6af25 stopped at src/ingest.py with exit code 124 (timeout).` (shell `Exit code: 124`), skipped all downstream steps, and logged `('16b6af25', '2026-11-22T20:28:10Z', 'src/ingest.py', 124, 'TIMEOUT after 3.0s')` in `pipeline_run`.
 
 4. **Two runs at once:** In Terminal 1, launched `python src/run_pipeline.py` with `PIPELINE_DRILL_SLEEP_SEC=15` (`run_id=8f4cce4e`, `run_time=2026-11-22T20:29:43Z`), holding `data/pipeline.lock`. While Terminal 1 was active, Terminal 2 ran `python src/run_pipeline.py` and exited immediately with `PIPELINE ALREADY RUNNING: Lock file exists at C:\Users\Ali\Desktop\Aviation_Delays_Weather_Modeling\data\pipeline.lock. Exiting with code 75.` (shell `Exit code: 75`), executing zero steps and writing zero rows to `pipeline_run`. Terminal 1 subsequently completed all 4 steps cleanly (`11,536` OpenSky states, `192` Open-Meteo rows, `+11,383` net new flight states, `exit_code=0`).
 
-5. **Missed runs:** Deliberately skipped 3 consecutive 6-hour scheduled triggers (~20.3h outage between `2026-11-22T20:46:28Z` and `2026-11-23T17:05:03Z`; detailed in *Missed runs* above). `src/monitor.py` raised `ALARM` on `last_success` (`20.6h > 14.0h`), `gaps` (`20.3h > 14.0h`), and `freshness`. Subsequent recovery run `run_id=09de1b78` (`2026-11-23T17:24:12Z`) healed Open-Meteo via `past_days=1` (`weather_reading_clean` updated from `504` rows at `2026-11-22T20:29:43Z` to `528` rows at `2026-11-23T17:24:12Z`, `48/48` hours complete) and resumed live OpenSky snapshots (`11,879` states), restoring `PASS` on `last_success` and `freshness` while retaining the `gaps` `ALARM` (`Exit code: 1`) across the 7-day audit window.
+5. **Missed runs:** Deliberately skipped 3 consecutive 6-hour scheduled triggers (~`20.6h` outage between `2026-11-22T20:29:43Z` and `2026-11-23T17:05:03Z`; detailed in *Missed runs* above). `src/monitor.py` raised `ALARM` on `last_success` (`20.6h > 14.0h`), `gaps` (`20.3h > 14.0h`), and `freshness`. Subsequent recovery run `run_id=09de1b78` (`2026-11-23T17:24:12Z`) healed Open-Meteo via `past_days=1` (`weather_reading_clean` updated from `504` rows at `2026-11-22T20:29:43Z` to `528` rows at `2026-11-23T17:24:12Z`, `48/48` hours complete) and resumed live OpenSky snapshots (`11,879` states), restoring `PASS` on `last_success` and `freshness` while retaining the `gaps` `ALARM` (`Exit code: 1`) across the 7-day audit window.
 
-6. **An old file re-loaded:** Queried the newest `weather_reading` record in `data/aviation.db`, re-ran an offline full reload across all `15` landed raw files (including older snapshots) via `python src/run_pipeline.py --skip-ingest` (`run_id=ffa96158`, `run_time=2026-11-22T20:32:55Z`, `rows_added: 0`, `1.00s`), and re-queried the same record:
+6. **An old file re-loaded:** Queried the newest `weather_reading` record in `data/aviation.db`, re-ran an offline full reload across all `15` landed raw files starting from `20261001T103303Z.json` via `python src/run_pipeline.py --skip-ingest` (`run_id=ffa96158`, `run_time=2026-11-22T20:32:55Z`, `rows_added: 0`, `1.00s`), and re-queried the same record:
    ```text
    BEFORE: ('2026-11-21T00:00:00Z', 14.4, '2026-11-22T20:29:43Z')
    AFTER:  ('2026-11-21T00:00:00Z', 14.4, '2026-11-22T20:29:43Z')
@@ -302,7 +310,7 @@ All drill hooks (`PIPELINE_DRILL_BAD_CRED`, `PIPELINE_DRILL_FAIL_STEP`, `PIPELIN
    The guarded `UPSERT` (`WHERE excluded.retrieved_at > weather_reading.retrieved_at`) preserved the newer retrieval without overwriting it.
 
 #### `pipeline_log.db` Verification for Drills
-Excerpt from `SELECT run_id, run_time, step, exit_code, detail FROM pipeline_run ORDER BY started_at DESC LIMIT 12`:
+Excerpt from `SELECT run_id, run_time, step, exit_code, detail FROM pipeline_run ORDER BY started_at DESC LIMIT 12` (captured at `2026-11-22T20:32:55Z`, directly prior to Drill 1 `f74eac77` at `20:46:28Z`, which is logged in the Nov 22 failure breakdown above):
 
 ```text
 ('ffa96158', '2026-11-22T20:32:55Z', 'src/validate.py', 0, 'VALIDATION SUCCESS: Pipeline is healthy.')
@@ -318,7 +326,7 @@ Excerpt from `SELECT run_id, run_time, step, exit_code, detail FROM pipeline_run
 ```
 
 #### `monitor.py` `ALARM` Verification
-To verify that `src/monitor.py` fails loudly and exits non-zero when thresholds are breached, we ran it with a future clock (`python src/monitor.py --now 2026-12-01T12:00:00Z`), triggering `ALARM` on `last_success`, `completeness`, and `freshness` with `Exit code: 1` (`gaps` `ALARM` will be verified during Drill 5 / Missed runs):
+To verify that every check in `src/monitor.py` fails loudly and exits non-zero when breached, we ran it with a future clock (`python src/monitor.py --now 2026-12-01T12:00:00Z`), triggering `ALARM` on `last_success`, `completeness`, and `freshness` with `Exit code: 1` (`gaps` `ALARM` was verified during Drill 5 / Missed runs above):
 
 ```text
 ALARM last_success   last full success 207.5h ago (2026-11-22T20:29:43Z) > 14.0h limit
@@ -328,9 +336,22 @@ ALARM freshness      stale relative to cutoff 2026-11-30T22:00:00Z: flight_state
 Exit code: 1
 ```
 
+### `monitor.py` on the day we tagged
+Executed on `2026-11-29` immediately after the `18:35 TRT` (`15:35:02Z`) scheduled run:
+
+```text
+PASS  last_success   last full success 0.0h ago (2026-11-29T15:35:02Z)
+PASS  gaps           no gaps > 48.0h in last 7 days
+PASS  completeness   48/48 expected hours present (2026-11-27T16:00:00Z .. 2026-11-29T15:00:00Z)
+PASS  freshness      both feeds fresh within 36.0h (fs=2026-11-29T15:34:55Z, wr=2026-11-29T15:35:02Z)
+Exit code: 0
+```
+
+---
+
 ## 5. What can still go wrong
-- **Permanent loss of OpenSky snapshots during outages:** Because OpenSky `/states/all` has `0h` historical memory, any power loss, laptop sleep, or internet outage spanning a 6-hour trigger permanently loses that global flight snapshot. `monitor.py` raises an `ALARM` once the gap exceeds `14.0h`, and `ingest.py` logs a `WARN` after `2.0h`, but past aircraft positions cannot be backfilled.
-- **Single-host scheduler failure:** Both `ops/run_pipeline.bat` and `ops/run_monitor.bat` run on a single Windows workstation (`DESKTOP-IU6TDC9`). If the machine remains powered off or Windows Update halts Task Scheduler, neither the pipeline nor the external monitor executes until a team member inspects the host.
-- **Silent upstream unit or semantic drift:** If OpenSky or Open-Meteo changes units (e.g., knots instead of m/s) or returns HTTP `200` with plausible-looking degraded readings inside our configured physical bounds, `STOP` checks will still pass and anomalies will only surface if they breach `validate.py`'s `5%` airborne missingness or `0.10x–10.0x` batch volume thresholds.
-- **Outages exceeding Open-Meteo's 7-day automated lookback:** If the host stays offline for more than `OPENMETEO_MAX_PAST_DAYS = 7` days, automated recovery will only heal the most recent 7 days and older weather hours will remain permanently missing unless manually backfilled.
-- **System clock skew and long-term full-reload scaling:** When `--run-time` is omitted during scheduled runs, the pipeline relies on the host UTC clock; major clock drift could skew freshness and `past_days` calculations. Additionally, while full reload currently completes in `0.66s` for `9` raw files, multi-month accumulation will eventually push `load.py` toward its `180s` timeout (`exit_code = 124`) unless migrated to a transactional file manifest table.
+- **Permanent loss of OpenSky snapshots during outages:** Because OpenSky `/states/all` has `0h` historical memory, any power loss, laptop sleep, or internet outage spanning a scheduled trigger permanently loses that timestamp's global flight states, even though `monitor.py` returns `PASS` once the next run succeeds.
+- **Both tasks failing together on a single host:** Because `AviationPipelineRun` (`ops/run_pipeline.bat`) and `AviationPipelineMonitor` (`ops/run_monitor.bat`) both run on the same personal laptop (`DESKTOP-IU6TDC9`), a multi-day power-off or Windows Update halt silences both the pipeline and the monitor until a team member boots and inspects the machine (a true external dead-man's switch requires a second host or remote alert webhook).
+- **Silent upstream semantic drift or partial geographic outage:** If OpenSky changes units or drops all North American receivers while returning >1,000 valid-looking European states within our physical bounds, batch volume stays within `0.10x–10.0x` and both `validate.py` and `monitor.py` will still report `PASS`.
+- **Outages exceeding Open-Meteo's 7-day automated lookback:** If the host stays offline for more than `OPENMETEO_MAX_PAST_DAYS = 7` days, automated recovery heals only the trailing 7 days and older weather hours remain missing unless manually backfilled.
+- **Disk exhaustion, database corruption outside a transaction, clock skew, and full-reload scaling:** Neither `run_pipeline.py` nor `monitor.py` checks free disk space or runs `PRAGMA integrity_check` before loading. Significant host UTC clock drift could skew scheduled `--run-time` freshness and `past_days` windows, and while full reload currently completes in `~1.0–2.1s` for `20+` raw files, multi-year accumulation will eventually require migrating to a transactional file-manifest loader before approaching the `180s` step timeout (`exit_code = 124`).
