@@ -339,29 +339,31 @@ def build_serving_layer(run_time_str=None):
                 SELECT
                     ac.aircraft_key,
                     ac.icao24,
-                    COALESCE(ac.canonical_icao24, ac.icao24) AS canonical_icao24,
+                    COALESCE(ai.canonical_icao24, ac.icao24) AS canonical_icao24,
                     ac.identity_flag,
-                    COALESCE(ac.origin_country_clean, 'Unknown') AS origin_country_clean,
+                    COALESCE(ac.origin_country, 'Unknown') AS origin_country_clean,
                     st.callsign_version,
                     st.valid_from,
                     COALESCE(LEAD(st.valid_from) OVER w, :end_time) AS valid_to,
                     CASE WHEN LEAD(st.valid_from) OVER w IS NULL THEN 1 ELSE 0 END AS is_current
                 FROM starts st
                 JOIN aircraft_clean ac ON ac.icao24 = st.icao24
+                LEFT JOIN aircraft_identity ai ON ai.alias_icao24 = ac.icao24
                 WINDOW w AS (PARTITION BY st.icao24 ORDER BY st.valid_from)
             ),
             fallback_missing AS (
                 SELECT
                     ac.aircraft_key,
                     ac.icao24,
-                    COALESCE(ac.canonical_icao24, ac.icao24) AS canonical_icao24,
+                    COALESCE(ai.canonical_icao24, ac.icao24) AS canonical_icao24,
                     ac.identity_flag,
-                    COALESCE(ac.origin_country_clean, 'Unknown') AS origin_country_clean,
-                    COALESCE(ac.callsign_clean, 'UNKNOWN') AS callsign_version,
+                    COALESCE(ac.origin_country, 'Unknown') AS origin_country_clean,
+                    COALESCE(ac.callsign, 'UNKNOWN') AS callsign_version,
                     :begin_time AS valid_from,
                     :end_time AS valid_to,
                     1 AS is_current
                 FROM aircraft_clean ac
+                LEFT JOIN aircraft_identity ai ON ai.alias_icao24 = ac.icao24
                 WHERE NOT EXISTS (SELECT 1 FROM versioned v WHERE v.aircraft_key = ac.aircraft_key)
             )
             INSERT INTO dim_aircraft (
@@ -512,9 +514,7 @@ def build_serving_layer(run_time_str=None):
         # ------------------------------------------------------------------
         if not skip_secondary_indexes:
             con.execute("CREATE INDEX idx_fact_flight_date_airborne ON fact_flight_obs (date_key, is_airborne)")
-            con.execute("CREATE INDEX idx_fact_flight_aircraft ON fact_flight_obs (aircraft_version_key)")
-            con.execute("CREATE INDEX idx_dim_aircraft_country ON dim_aircraft (origin_country_clean)")
-
+            
         con.execute("COMMIT")
 
     except Exception as exc:
