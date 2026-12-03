@@ -1,6 +1,6 @@
  # Aviation Delays & Weather Modeling
 
-**Status:** M1 - ingestion complete
+**Status:** M6 — serving layer built by the pipeline since 2026-12-03; design justified in docs/design.md.
 
 ## The Question
 This project aims to predict flight delay probabilities and duration based on meteorological conditions at both the departure and arrival locations. By joining flight logs with localized weather data, we can explain how specific storm or wind profiles impact aviation logistics. Ultimately, this model will identify which specific flight routes are most vulnerable to cascading delays during adverse weather events.
@@ -232,7 +232,7 @@ jupyter nbconvert --to notebook --execute --inplace notebooks/m4_eda.ipynb
 
 **Status:** M4 - Exploratory analysis complete
 
-## Pipeline
+## Pipeline (M5)
 
 ```bash
 python src/run_pipeline.py                # fetch, load, clean, validate
@@ -247,3 +247,22 @@ The pipeline runs automatically **daily** via Windows Task Scheduler, defined in
 `src/run_pipeline.py` executes each stage as a separate subprocess and halts immediately on the first non-zero exit code (or exit code `124` on timeout), ensuring downstream stages never run on stale or partial data while logging every executed step in `data/pipeline_log.db`. Overlapping executions are blocked with an atomic lock file (`data/pipeline.lock`, exit code `75`), and atomic transactions leave `data/aviation.db` unchanged if a load or clean step fails. Outside the pipeline, `src/monitor.py` inspects the database and run log read-only and exits non-zero with `ALARM` on stalled runs, gaps over 48 hours, missing hourly weather slots, or feeds stale beyond 36 hours; full design decisions, operations, and failure-drill evidence are documented in [`docs/pipeline.md`](docs/pipeline.md).
 
 **Status:** M5 — pipeline running on a schedule since 2026-11-22.
+
+---
+
+## Serving Layer (M6)
+
+A star-schema serving layer is rebuilt atomically on every pipeline run (`src/build_serving.py`, after cleaning and before validation) and verified by 5 `STOP` checks in `src/validate.py`. See the full schema diagram, SCD Type 2 history rules, and physical measurements in [`docs/design.md`](docs/design.md).
+
+- **`dim_date`:** One row per local calendar day (`Europe/Istanbul`, permanent UTC+3) with weekend, season, Turkish public holiday, and working-day flags.
+- **`dim_location`:** One row per weather monitoring station (normalised `0.25°` grid cell for Istanbul Airport, LTFM).
+- **`dim_aircraft`:** One row per aircraft (`aircraft_key`) per callsign validity interval `[valid_from, valid_to)` in UTC (SCD Type 2 for callsign, Type 1 for country and identity resolution).
+- **`fact_flight_obs`:** One row per cleaned flight state observation with pre-computed quality flags and point-in-time `aircraft_version_key`.
+- **`fact_weather_day`:** One row per weather location per local calendar day with additive sum/count components and an `is_valid_day` (`>= 18h`) coverage flag.
+
+```bash
+python src/run_pipeline.py --skip-ingest  # rebuilds core and serving layer, then validates
+python src/measure.py                     # sizes, plans and times quoted in docs/design.md
+```
+
+**Status:** M6 — serving layer built by the pipeline since 2026-12-03; design justified in docs/design.md.
