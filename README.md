@@ -1,6 +1,6 @@
  # Aviation Delays & Weather Modeling
 
-**Status:** M6 — serving layer built by the pipeline since 2026-12-03; design justified in docs/design.md.
+**Status:** M7 — model trained by the pipeline since 2026-12-11; evaluation in docs/model_report.md.
 
 ## The Question
 This project aims to predict flight delay probabilities and duration based on meteorological conditions at both the departure and arrival locations. By joining flight logs with localized weather data, we can explain how specific storm or wind profiles impact aviation logistics. Ultimately, this model will identify which specific flight routes are most vulnerable to cascading delays during adverse weather events.
@@ -266,3 +266,18 @@ python src/measure.py                     # sizes, plans and times quoted in doc
 ```
 
 **Status:** M6 — serving layer built by the pipeline since 2026-12-03; design justified in docs/design.md.
+
+---
+
+## Model (M7)
+
+We predict airborne ground velocity (m/s) for unseen aircraft (`aircraft_key` held out) at ADS-B telemetry arrival using barometric altitude, local calendar attributes, and registration country.
+
+- **Result (Final Test MAE, 11,819 unseen aircraft):** `hgb_mae` (`20.737 m/s`) vs. best baseline `country_training_mean` (`62.156 m/s`) — paired bootstrap difference **`-41.419 m/s [-42.058, -40.782]`**. Full leakage audit, diagnosis, ceiling analysis, and model card details are in [`docs/model_report.md`](docs/model_report.md).
+
+```bash
+python src/run_pipeline.py --skip-ingest  # rebuilds serving layer, training table, model and card
+cat models/velocity_model.json            # every number in docs/model_report.md
+```
+
+**Status:** M7 — model trained by the pipeline since 2026-12-11; evaluation in docs/model_report.md.
