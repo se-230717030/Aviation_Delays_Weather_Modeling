@@ -1,0 +1,122 @@
+{
+  "target": "Airborne ground velocity in m/s (target_velocity) for trusted airborne observations (is_airborne=1, is_trusted_velocity=1, is_trusted_altitude=1)",
+  "unit": "One row = one trusted airborne flight state observation (flight_obs_key); independent evaluation entity = aircraft_key",
+  "prediction_time": "At ADS-B telemetry arrival (observed_at) for an unseen aircraft (entity-held-out)",
+  "built_from_run_id": "a67aadd6",
+  "trained_at": "2026-12-11T17:31:49Z",
+  "split": {
+    "strategy": "Entity-held-out GroupShuffleSplit on aircraft_key (80% train / 20% test, random_state=42)",
+    "training_rows": 196671,
+    "test_rows": 48799,
+    "training_entities": 47275,
+    "test_entities": 11819,
+    "training_window": [
+      "2026-10-01T08:41:40Z",
+      "2026-12-11T15:34:56Z"
+    ],
+    "test_window": [
+      "2026-10-01T09:46:40Z",
+      "2026-12-11T15:34:56Z"
+    ]
+  },
+  "features": [
+    "baro_altitude",
+    "local_hour",
+    "is_weekend",
+    "is_holiday",
+    "is_working_day",
+    "season",
+    "origin_country_clean"
+  ],
+  "model": "hgb_mae: ColumnTransformer(OrdinalEncoder on season/country) + HistGradientBoostingRegressor(loss='absolute_error')",
+  "settings": {
+    "max_depth": 8,
+    "max_iter": 100,
+    "learning_rate": 0.08,
+    "loss": "absolute_error",
+    "random_state": 42
+  },
+  "settings_chosen_by": "5-fold GroupKFold over training aircraft_key (no test rows touched). Grids: Ridge alpha=[0.1, 1.0, 10.0, 100.0, 1000.0, 10000.0] -> 0.1 (CV MAE 23.7779); Huber alpha=[0.01, 0.1, 1.0, 10.0] -> 0.01 (CV MAE 23.6648); HGB max_depth=[3, 5, 8] -> 8 (CV MAE 20.8207). Selected hgb_mae by lowest training CV MAE.",
+  "cv_grids": {
+    "ridge_poly2": {
+      "0.1": 23.7779,
+      "1.0": 23.7783,
+      "10.0": 23.7818,
+      "100.0": 23.8269,
+      "1000.0": 24.5234,
+      "10000.0": 28.6405
+    },
+    "huber_poly2": {
+      "0.01": 23.6648,
+      "0.1": 23.6654,
+      "1.0": 23.6698,
+      "10.0": 23.7851
+    },
+    "hgb_mae": {
+      "3": 21.7092,
+      "5": 20.9828,
+      "8": 20.8207
+    }
+  },
+  "baselines": {
+    "overall_training_mean": 169.58,
+    "country_training_mean": "Per-country mean fitted on 196,671 training rows (142 countries; fallback=169.580 m/s)"
+  },
+  "metrics": {
+    "metric": "MAE (m/s)",
+    "final_test": {
+      "overall_training_mean": 66.365,
+      "country_training_mean": 62.156,
+      "ridge_poly2": 23.619,
+      "huber_poly2": 23.509,
+      "hgb_mae": 20.737,
+      "selected_model_guarded": 20.737
+    },
+    "training": {
+      "overall_training_mean": 65.949,
+      "country_training_mean": 61.606,
+      "ridge_poly2": 23.734,
+      "huber_poly2": 23.622,
+      "hgb_mae": 20.674
+    },
+    "development_5fold_group_cv": {
+      "overall_training_mean": 65.95,
+      "country_training_mean": 61.711,
+      "ridge_poly2": 23.7779,
+      "huber_poly2": 23.6648,
+      "hgb_mae": 20.8207
+    },
+    "cv_fold_std": {
+      "ridge_poly2": 0.2551,
+      "huber_poly2": 0.2761,
+      "hgb_mae": 0.227
+    }
+  },
+  "ceiling": {
+    "method": "Correlation of strongest feature (baro_altitude) with training target residual (target_velocity - country_training_mean)",
+    "train_corr_r": 0.8469,
+    "sqrt_1_minus_r2": 0.5318,
+    "implied_single_feature_linear_floor_mae": 33.054
+  },
+  "uncertainty": "hgb_mae (guarded) - country_training_mean, paired bootstrap over 11,819 test aircraft_key units (10,000 resamples, seed=10): -41.419 m/s [-42.058, -40.782]",
+  "uncertainty_details": {
+    "selected_vs_best_baseline": {
+      "diff": -41.419,
+      "ci_95": [
+        -42.058,
+        -40.782
+      ],
+      "units": 11819
+    },
+    "ridge_vs_best_baseline": {
+      "diff": -38.537,
+      "ci_95": [
+        -39.138,
+        -37.928
+      ],
+      "units": 11819
+    }
+  },
+  "guard": "Fall back to country_training_mean when baro_altitude is outside training range [0.0, 19994.9] m; 0 of 48,799 test rows fell back.",
+  "known_limits": "OpenSky /states/all lacks aircraft model/engine class (jet vs turboprop vs light piston) and upper-air wind vectors (headwind/tailwind at cruise altitude), which explain the remaining irreducible velocity error."
+}

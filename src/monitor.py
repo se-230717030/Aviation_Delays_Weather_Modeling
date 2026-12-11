@@ -15,7 +15,7 @@ SCHEDULE_INTERVAL_HOURS = 24.0      # Planlanan çalışma aralığı (6 saatte 
 LAST_SUCCESS_MAX_HOURS = 48.0      # Son tam başarılı çalışma 2x aralık + 2s tampon (14 saat) sınırını aşarsa ALARM
 MAX_GAP_HOURS = 48.0               # Ardışık ingestion çalıştırmaları arasında 14 saatten uzun boşluk varsa ALARM
 GAP_LOOKBACK_DAYS = 7              # Boşluk taraması son 7 gün üzerinden yapılır
-EXPECTED_FULL_STEPS = 5            # Tam bir zamanlanmış çalıştırmada 4 adım (ingest, load, clean, validate) vardır
+EXPECTED_FULL_STEPS = 7            # ingest, load, clean, build_serving, build_training, validate, train_model
 
 COMPLETENESS_HOURS = 48            # Son 48 saatlik saatlik takvimde (weather_reading_clean) eksik saat kontrolü
 EXPECTED_LOCATIONS = 1             # Her saat için beklenen konum sayısı (İstanbul Havalimanı)

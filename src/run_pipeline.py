@@ -19,6 +19,7 @@ STEP_TIMEOUTS = {
     "src/build_serving.py": 180,
     "src/build_training.py": 120,
     "src/validate.py": 60,
+    "src/train_model.py": 360,
 }
 
 PIPELINE_LOG_SCHEMA = """
@@ -115,7 +116,7 @@ def main():
     run_id = uuid.uuid4().hex[:8]
     _, run_iso = parse_run_time(args.run_time)
 
-    steps = ["src/load.py", "src/clean.py", "src/build_serving.py", "src/build_training.py", "src/validate.py"]
+    steps = ["src/load.py", "src/clean.py", "src/build_serving.py", "src/build_training.py", "src/validate.py", "src/train_model.py"]
     if not args.skip_ingest:
         steps.insert(0, "src/ingest.py")
 
@@ -130,6 +131,8 @@ def main():
             step_path = os.path.join(BASE_DIR, step)
             timeout_sec = float(timeout_override) if timeout_override else STEP_TIMEOUTS[step]
             cmd = [sys.executable, step_path, "--run-time", run_iso]
+            if step == "src/train_model.py":
+                cmd.extend(["--run-id", run_id])
 
             print(f"\n--- Running {step} (timeout={timeout_sec}s) ---")
             started_at = wall_clock_utc()
