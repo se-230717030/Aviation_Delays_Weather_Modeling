@@ -220,7 +220,68 @@ def run_validation(db_path, run_time_str=None):
             print(f"PASS  Serving weather coverage: all {total_days} local days meet >=18h validity rule")
         else:
             print(f"WARN  Serving weather coverage: {invalid_days}/{total_days} local day(s) marked is_valid_day=0 (<18 trusted hours)")
+    # ---------------------------------------------------------
+    # M7 TRAINING TABLE STOP KONTROLLERİ (Bölüm 4)
+    # ---------------------------------------------------------
+    has_training = cur.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        ("training_flight_velocity",)
+    ).fetchone()[0]
 
+    if has_training == 0:
+        print("STOP  Training table missing: training_flight_velocity does not exist")
+        stop_failed = True
+    else:
+        # STOP 9: Every target row is a valid unit of the serving layer
+        tr_count = cur.execute("SELECT COUNT(*) FROM training_flight_velocity").fetchone()[0]
+        expected_tr = cur.execute("""
+            SELECT COUNT(*) FROM fact_flight_obs
+            WHERE is_airborne = ? AND is_trusted_velocity = ? AND is_trusted_altitude = ?
+              AND velocity IS NOT NULL AND baro_altitude IS NOT NULL
+        """, (1, 1, 1)).fetchone()[0]
+        invalid_units = cur.execute("""
+            SELECT COUNT(*) FROM training_flight_velocity t
+            LEFT JOIN fact_flight_obs f ON f.flight_obs_key = t.flight_obs_key
+            WHERE f.flight_obs_key IS NULL
+               OR f.is_airborne != ?
+               OR f.is_trusted_velocity != ?
+               OR f.is_trusted_altitude != ?
+        """, (1, 1, 1)).fetchone()[0]
+
+        if tr_count == expected_tr and invalid_units == 0 and tr_count > 0:
+            print(f"PASS  Training table valid units OK ({tr_count:,} == {expected_tr:,} eligible serving rows)")
+        else:
+            print(f"STOP  Training table unit mismatch: rows={tr_count}, expected={expected_tr}, invalid_units={invalid_units}")
+            stop_failed = True
+
+        # STOP 10: Every feature comes from the time it claims (as-of & SCD2 validity check)
+        bad_as_of = cur.execute("""
+            SELECT COUNT(*) FROM training_flight_velocity
+            WHERE feature_observed_at != target_observed_at
+               OR feature_date_key != target_date_key
+               OR target_observed_at < dim_valid_from
+               OR target_observed_at >= dim_valid_to
+        """).fetchone()[0]
+        if bad_as_of == 0:
+            print("PASS  Training table as-of check OK (all features match prediction time and SCD2 validity)")
+        else:
+            print(f"STOP  Training table as-of violation: {bad_as_of} row(s) have mismatched feature time or SCD2 interval")
+            stop_failed = True
+
+        # STOP 11: One row per unit (no duplicates)
+        dup_tr_units = cur.execute("""
+            SELECT COUNT(*) FROM (
+                SELECT flight_obs_key FROM training_flight_velocity
+                GROUP BY flight_obs_key
+                HAVING COUNT(*) > 1
+            )
+        """).fetchone()[0]
+        if dup_tr_units == 0:
+            print("PASS  Training table uniqueness OK (one row per flight_obs_key)")
+        else:
+            print(f"STOP  Training table duplicate units detected: {dup_tr_units}")
+            stop_failed = True
+            
     # ---------------------------------------------------------
     # WARN 1: Havadaki Filo Eksik İrtifa Oranı
     # ---------------------------------------------------------

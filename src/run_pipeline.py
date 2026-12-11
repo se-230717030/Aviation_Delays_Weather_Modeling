@@ -17,6 +17,7 @@ STEP_TIMEOUTS = {
     "src/load.py": 180,
     "src/clean.py": 180,
     "src/build_serving.py": 180,
+    "src/build_training.py": 120,
     "src/validate.py": 60,
 }
 
@@ -114,7 +115,7 @@ def main():
     run_id = uuid.uuid4().hex[:8]
     _, run_iso = parse_run_time(args.run_time)
 
-    steps = ["src/load.py", "src/clean.py", "src/build_serving.py", "src/validate.py"]
+    steps = ["src/load.py", "src/clean.py", "src/build_serving.py", "src/build_training.py", "src/validate.py"]
     if not args.skip_ingest:
         steps.insert(0, "src/ingest.py")
 

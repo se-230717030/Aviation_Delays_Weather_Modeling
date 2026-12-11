@@ -122,9 +122,10 @@ def build_serving_layer(run_time_str=None):
         con.execute("BEGIN")
 
         # ------------------------------------------------------------------
-        # 1. Eski serving nesnelerini FK sırasına göre temizle
+        # 1. Eski serving (ve ona bağlı training) nesnelerini FK sırasına göre temizle
         # ------------------------------------------------------------------
         for tbl in (
+            "training_flight_velocity",
             "fact_flight_obs",
             "fact_weather_day",
             "dim_aircraft",
